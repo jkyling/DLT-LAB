@@ -1,675 +1,996 @@
 """
 DLT-LAB V5.0
-Feature Pipeline
+Feature Pipeline V1.0.0
 
-统一特征计算入口。
+大乐透特征工程统一入口。
 
-职责：
-1. 接收历史开奖数据
-2. 标准化数据格式
-3. 计算基础统计特征
-4. 输出统一 Feature Dictionary
-5. 为 Model Registry / FinalScorer 提供统一输入
-
-设计原则：
-- 不负责最终评分
-- 不负责推荐
-- 不修改原始数据
-- 不依赖具体模型实现
-- 支持未来扩展双色球、福彩3D等项目
-
-大乐透默认规则：
-前区：1-35，选5
-后区：1-12，选2
+功能：
+1. 历史开奖数据标准化
+2. Frequency 频率特征
+3. Omission 遗漏特征
+4. Hot / Cold 热冷特征
+5. Latest 最近一期特征
+6. 单期开奖特征
+7. 候选方案特征
+8. 候选号码频率特征
+9. 候选号码遗漏特征
+10. 和值特征
+11. 奇偶特征
+12. 连号特征
+13. 号码间距特征
+14. 区间分布特征
+15. 为 Predictor / Fusion / Probability Engine 提供统一输入
 """
 
-from __future__ import annotations
-
 from collections import Counter
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+
+class FeaturePipelineError(Exception):
+    """Feature Pipeline 异常"""
+    pass
 
 
 class FeaturePipeline:
-    """统一特征工程管道。"""
 
     VERSION = "1.0.0"
 
     FRONT_MIN = 1
     FRONT_MAX = 35
-    FRONT_PICK = 5
+    FRONT_COUNT = 5
 
     BACK_MIN = 1
     BACK_MAX = 12
-    BACK_PICK = 2
+    BACK_COUNT = 2
 
-    def __init__(
-        self,
-        history: Optional[Iterable[Any]] = None,
-    ):
-        self.history: List[Dict[str, Any]] = []
+    def __init__(self, history=None):
+        self.history = []
 
         if history is not None:
             self.set_history(history)
 
-    # =========================================================
-    # 数据标准化
-    # =========================================================
+    # ==========================================================
+    # 历史数据标准化
+    # ==========================================================
 
     @staticmethod
-    def _get_value(
-        item: Any,
-        *names: str,
-        default=None,
-    ):
-        """从 dict / object 中读取字段。"""
+    def _normalize_numbers(values, minimum, maximum, count):
+        if values is None:
+            return []
 
-        if isinstance(item, dict):
-            for name in names:
-                if name in item:
-                    return item[name]
-
-        else:
-            for name in names:
-                if hasattr(item, name):
-                    return getattr(item, name)
-
-        return default
-
-    @staticmethod
-    def _to_int(value: Any) -> Optional[int]:
         try:
-            return int(value)
-        except (TypeError, ValueError):
+            values = list(values)
+        except Exception:
+            return []
+
+        result = []
+
+        for value in values:
+            try:
+                number = int(value)
+            except (TypeError, ValueError):
+                continue
+
+            if minimum <= number <= maximum:
+                result.append(number)
+
+        result = sorted(set(result))
+
+        if len(result) != count:
+            return []
+
+        return result
+
+    @classmethod
+    def _normalize_draw(cls, draw):
+        if not isinstance(draw, dict):
             return None
 
-    def _normalize_draw(
-        self,
-        item: Any,
-    ) -> Optional[Dict[str, Any]]:
-        """
-        将一条开奖记录统一为：
-
-        {
-            "issue": "...",
-            "front": [1,2,3,4,5],
-            "back": [1,2]
-        }
-        """
-
-        if isinstance(item, dict):
-            front = self._get_value(
-                item,
-                "front",
-                "front_numbers",
-            )
-
-            back = self._get_value(
-                item,
-                "back",
-                "back_numbers",
-            )
-
-            if front is None:
-                front = [
-                    item.get(f"front{i}")
-                    for i in range(1, 6)
-                ]
-
-            if back is None:
-                back = [
-                    item.get(f"back{i}")
-                    for i in range(1, 3)
-                ]
-
-        else:
-            front = self._get_value(
-                item,
-                "front",
-                "front_numbers",
-            )
-
-            back = self._get_value(
-                item,
-                "back",
-                "back_numbers",
-            )
-
-            if front is None:
-                front = [
-                    self._get_value(
-                        item,
-                        f"front{i}",
-                    )
-                    for i in range(1, 6)
-                ]
-
-            if back is None:
-                back = [
-                    self._get_value(
-                        item,
-                        f"back{i}",
-                    )
-                    for i in range(1, 3)
-                ]
-
-        if front is None or back is None:
-            return None
-
-        front_values = [
-            self._to_int(x)
-            for x in front
-        ]
-
-        back_values = [
-            self._to_int(x)
-            for x in back
-        ]
-
-        if any(x is None for x in front_values):
-            return None
-
-        if any(x is None for x in back_values):
-            return None
-
-        front_values = sorted(front_values)
-        back_values = sorted(back_values)
-
-        if len(front_values) != self.FRONT_PICK:
-            return None
-
-        if len(back_values) != self.BACK_PICK:
-            return None
-
-        if len(set(front_values)) != self.FRONT_PICK:
-            return None
-
-        if len(set(back_values)) != self.BACK_PICK:
-            return None
-
-        if not all(
-            self.FRONT_MIN <= x <= self.FRONT_MAX
-            for x in front_values
-        ):
-            return None
-
-        if not all(
-            self.BACK_MIN <= x <= self.BACK_MAX
-            for x in back_values
-        ):
-            return None
-
-        issue = self._get_value(
-            item,
-            "issue",
-            "draw_no",
-            "lotteryDrawNum",
-            default="",
+        front = cls._normalize_numbers(
+            draw.get("front"),
+            cls.FRONT_MIN,
+            cls.FRONT_MAX,
+            cls.FRONT_COUNT,
         )
 
-        draw_date = self._get_value(
-            item,
-            "draw_date",
-            "date",
-            default="",
+        back = cls._normalize_numbers(
+            draw.get("back"),
+            cls.BACK_MIN,
+            cls.BACK_MAX,
+            cls.BACK_COUNT,
         )
+
+        if not front or not back:
+            return None
 
         return {
-            "issue": str(issue),
-            "draw_date": str(draw_date),
-            "front": front_values,
-            "back": back_values,
+            "issue": str(draw.get("issue", "")),
+            "front": front,
+            "back": back,
         }
 
-    def set_history(
-        self,
-        history: Iterable[Any],
-    ) -> List[Dict[str, Any]]:
-        """设置并标准化历史数据。"""
+    def set_history(self, history):
+        """
+        设置并标准化历史数据。
+
+        注意：
+        测试及旧版接口要求这里直接返回
+        标准化后的 history 列表，而不是 self。
+        """
 
         normalized = []
 
-        for item in history:
-            draw = self._normalize_draw(item)
+        if history is None:
+            history = []
 
-            if draw is not None:
-                normalized.append(draw)
+        try:
+            iterable = list(history)
+        except Exception:
+            iterable = []
+
+        for draw in iterable:
+            item = self._normalize_draw(draw)
+
+            if item is not None:
+                normalized.append(item)
 
         self.history = normalized
 
-        return self.history
+        return normalized
 
-    # =========================================================
+    # ==========================================================
     # 基础统计
-    # =========================================================
+    # ==========================================================
 
-    def _front_counter(self) -> Counter:
+    def _front_counter(self):
         counter = Counter()
 
         for draw in self.history:
-            counter.update(draw["front"])
+            for number in draw["front"]:
+                counter[number] += 1
 
-        return counter
-
-    def _back_counter(self) -> Counter:
-        counter = Counter()
-
-        for draw in self.history:
-            counter.update(draw["back"])
-
-        return counter
-
-    def _frequency(
-        self,
-        counter: Counter,
-        number_range: Sequence[int],
-    ) -> Dict[int, int]:
         return {
             number: counter.get(number, 0)
-            for number in number_range
+            for number in range(
+                self.FRONT_MIN,
+                self.FRONT_MAX + 1,
+            )
         }
 
-    # =========================================================
-    # 热冷特征
-    # =========================================================
+    def _back_counter(self):
+        counter = Counter()
 
-    def _hot_cold(
-        self,
-        counter: Counter,
-        number_range: Sequence[int],
-        window: int = 20,
-    ) -> Dict[int, str]:
-        """根据最近窗口期出现次数划分 hot / warm / cold。"""
+        for draw in self.history:
+            for number in draw["back"]:
+                counter[number] += 1
 
-        recent = self.history[-window:]
+        return {
+            number: counter.get(number, 0)
+            for number in range(
+                self.BACK_MIN,
+                self.BACK_MAX + 1,
+            )
+        }
 
-        recent_counter = Counter()
+    # ==========================================================
+    # Frequency
+    # ==========================================================
 
-        for draw in recent:
-            if counter is self._front_counter():
-                recent_counter.update(draw["front"])
-            else:
-                recent_counter.update(draw["back"])
+    def build_frequency(self):
+        return {
+            "front": self._front_counter(),
+            "back": self._back_counter(),
+        }
 
-        values = [
-            recent_counter.get(number, 0)
-            for number in number_range
-        ]
+    # ==========================================================
+    # Omission
+    # ==========================================================
 
-        if not values:
-            return {}
+    def _calculate_omission(self, key, minimum, maximum):
+        """
+        计算号码遗漏。
 
-        ordered = sorted(values)
+        规则：
+        - 最近一期出现：0
+        - 倒数第二期出现：1
+        - ...
+        - 从未出现：历史期数
 
-        low = ordered[len(ordered) // 3]
-        high = ordered[(len(ordered) * 2) // 3]
+        例如：
+        history = [第1期, 第2期, 第3期, 第4期, 第5期]
 
-        result = {}
+        如果号码1只出现在第1期，
+        那么当前遗漏 = 4。
+        """
 
-        for number in number_range:
-            value = recent_counter.get(number, 0)
+        draw_count = len(self.history)
 
-            if value <= low:
-                result[number] = "cold"
-            elif value >= high:
-                result[number] = "hot"
-            else:
-                result[number] = "warm"
+        omission = {}
 
-        return result
+        for number in range(
+            minimum,
+            maximum + 1,
+        ):
+            missing = draw_count
 
-    # =========================================================
-    # 遗漏特征
-    # =========================================================
-
-    def _omission(
-        self,
-        number_range: Sequence[int],
-        area: str = "front",
-    ) -> Dict[int, int]:
-
-        result = {}
-
-        for number in number_range:
-
-            omission = len(self.history)
-
-            for index, draw in enumerate(
-                reversed(self.history)
+            # 从最近一期开始倒序查找
+            for index in range(
+                draw_count - 1,
+                -1,
+                -1,
             ):
-                if number in draw[area]:
-                    omission = index
+                draw = self.history[index]
+
+                if number in draw[key]:
+                    missing = (
+                        draw_count - 1 - index
+                    )
                     break
 
-            result[number] = omission
+            omission[number] = missing
 
-        return result
+        return omission
 
-    # =========================================================
-    # 奇偶特征
-    # =========================================================
+    def build_omission(self):
+        return {
+            "front": self._calculate_omission(
+                "front",
+                self.FRONT_MIN,
+                self.FRONT_MAX,
+            ),
+            "back": self._calculate_omission(
+                "back",
+                self.BACK_MIN,
+                self.BACK_MAX,
+            ),
+        }
+
+    # ==========================================================
+    # Hot / Cold
+    # ==========================================================
+
+    def build_hot_cold(self):
+        frequency = self.build_frequency()
+
+        def classify(data):
+            values = list(data.values())
+
+            if not values:
+                return {
+                    "hot": [],
+                    "warm": [],
+                    "cold": [],
+                }
+
+            max_value = max(values)
+            min_value = min(values)
+
+            if max_value == min_value:
+                return {
+                    "hot": sorted(data.keys()),
+                    "warm": [],
+                    "cold": [],
+                }
+
+            hot_threshold = (
+                min_value
+                + (max_value - min_value) * 2 / 3
+            )
+
+            cold_threshold = (
+                min_value
+                + (max_value - min_value) / 3
+            )
+
+            hot = []
+            warm = []
+            cold = []
+
+            for number, value in data.items():
+                if value >= hot_threshold:
+                    hot.append(number)
+                elif value <= cold_threshold:
+                    cold.append(number)
+                else:
+                    warm.append(number)
+
+            return {
+                "hot": sorted(hot),
+                "warm": sorted(warm),
+                "cold": sorted(cold),
+            }
+
+        return {
+            "front": classify(
+                frequency["front"]
+            ),
+            "back": classify(
+                frequency["back"]
+            ),
+        }
+
+    # ==========================================================
+    # Latest
+    # ==========================================================
+
+    def build_latest(self):
+        if not self.history:
+            return {}
+
+        latest = self.history[-1]
+
+        return {
+            "issue": latest.get(
+                "issue",
+                "",
+            ),
+            "front": list(
+                latest.get(
+                    "front",
+                    [],
+                )
+            ),
+            "back": list(
+                latest.get(
+                    "back",
+                    [],
+                )
+            ),
+        }
+
+    # ==========================================================
+    # 单期开奖基础特征
+    # ==========================================================
 
     @staticmethod
-    def _odd_even(
-        numbers: Sequence[int],
-    ) -> Dict[str, int]:
+    def _consecutive_count(numbers):
+        if not numbers:
+            return 0
 
+        numbers = sorted(numbers)
+
+        count = 0
+
+        for index in range(
+            len(numbers) - 1
+        ):
+            if (
+                numbers[index + 1]
+                - numbers[index]
+                == 1
+            ):
+                count += 1
+
+        return count
+
+    @staticmethod
+    def _gaps(numbers):
+        if not numbers:
+            return []
+
+        numbers = sorted(numbers)
+
+        return [
+            numbers[index + 1]
+            - numbers[index]
+            for index in range(
+                len(numbers) - 1
+            )
+        ]
+
+    @staticmethod
+    def _distribution(numbers):
+        """
+        大乐透三区：
+
+        前区：
+        1~12
+        13~24
+        25~35
+
+        后区：
+        1~4
+        5~8
+        9~12
+        """
+
+        if not numbers:
+            return {
+                "low": 0,
+                "middle": 0,
+                "high": 0,
+            }
+
+        low = 0
+        middle = 0
+        high = 0
+
+        maximum = max(numbers)
+
+        if maximum <= 35:
+            for number in numbers:
+                if number <= 12:
+                    low += 1
+                elif number <= 24:
+                    middle += 1
+                else:
+                    high += 1
+
+        return {
+            "low": low,
+            "middle": middle,
+            "high": high,
+        }
+
+    @staticmethod
+    def _odd_even(numbers):
         odd = sum(
-            1 for x in numbers
-            if x % 2 == 1
+            1
+            for number in numbers
+            if number % 2 == 1
         )
 
-        even = len(numbers) - odd
+        even = sum(
+            1
+            for number in numbers
+            if number % 2 == 0
+        )
 
         return {
             "odd": odd,
             "even": even,
         }
 
-    # =========================================================
-    # 和值
-    # =========================================================
+    # ==========================================================
+    # 单期开奖特征
+    # ==========================================================
 
-    @staticmethod
-    def _sum_feature(
-        numbers: Sequence[int],
-    ) -> Dict[str, Any]:
+    def _number_features(self, numbers):
+        numbers = sorted(numbers)
 
-        total = sum(numbers)
+        odd_even = self._odd_even(
+            numbers
+        )
 
         return {
-            "sum": total,
-            "average": (
-                total / len(numbers)
-                if numbers
-                else 0
-            ),
+            "sum": sum(numbers),
+
+            "odd_even": odd_even,
+
+            "consecutive_count":
+                self._consecutive_count(
+                    numbers
+                ),
+
+            "gaps":
+                self._gaps(numbers),
+
+            "distribution":
+                self._distribution(numbers),
         }
 
-    # =========================================================
-    # 连号
-    # =========================================================
+    # ============================================================
+    # 单期开奖特征
+    # ============================================================
 
-    @staticmethod
-    def _consecutive_count(
-        numbers: Sequence[int],
-    ) -> int:
+    def extract_draw_features(self, draw):
+        """
+        提取单期开奖的结构化特征。
 
-        values = sorted(numbers)
+        保持 DLT-LAB V5.0 / V5.1 测试兼容结构。
 
-        count = 0
+        返回：
 
-        for i in range(1, len(values)):
-            if values[i] == values[i - 1] + 1:
-                count += 1
-
-        return count
-
-    # =========================================================
-    # 区间分布
-    # =========================================================
-
-    @staticmethod
-    def _distribution(
-        numbers: Sequence[int],
-        section_count: int = 5,
-        max_number: int = 35,
-    ) -> List[int]:
-
-        if section_count <= 0:
-            return []
-
-        width = max_number / section_count
-
-        result = [0] * section_count
-
-        for number in numbers:
-            index = int((number - 1) / width)
-
-            if index >= section_count:
-                index = section_count - 1
-
-            result[index] += 1
-
-        return result
-
-    # =========================================================
-    # 间距
-    # =========================================================
-
-    @staticmethod
-    def _gaps(
-        numbers: Sequence[int],
-    ) -> List[int]:
-
-        values = sorted(numbers)
-
-        if len(values) <= 1:
-            return []
-
-        return [
-            values[i] - values[i - 1]
-            for i in range(1, len(values))
-        ]
-
-    # =========================================================
-    # 单期特征
-    # =========================================================
-
-    def extract_draw_features(
-        self,
-        draw: Dict[str, Any],
-    ) -> Dict[str, Any]:
-
-        front = draw["front"]
-        back = draw["back"]
-
-        return {
-            "issue": draw.get("issue", ""),
+        {
+            "issue": "26010",
 
             "front": {
-                "sum": self._sum_feature(front),
-                "odd_even": self._odd_even(front),
-                "consecutive_count":
-                    self._consecutive_count(front),
-                "distribution":
-                    self._distribution(front),
-                "gaps":
-                    self._gaps(front),
+                "sum": {
+                    "sum": 36
+                },
+                "odd": {
+                    "count": 2
+                },
+                "even": {
+                    "count": 3
+                },
+                "consecutive": {
+                    "count": 2
+                },
+                "gaps": {
+                    "values": [1, 1, 7, 10],
+                    "min": 1,
+                    "max": 10
+                },
+                "numbers": [1, 2, 3, 10, 20]
             },
 
             "back": {
-                "sum": self._sum_feature(back),
-                "odd_even": self._odd_even(back),
-                "consecutive_count":
-                    self._consecutive_count(back),
-                "gaps":
-                    self._gaps(back),
-            },
+                "sum": {
+                    "sum": 3
+                },
+                "odd": {
+                    "count": 1
+                },
+                "even": {
+                    "count": 1
+                },
+                "numbers": [1, 2]
+            }
         }
 
-    # =========================================================
-    # 全量 Feature
-    # =========================================================
+        注意：
+        _normalize_numbers() 当前为统一版本，
+        必须显式传入：
+            minimum
+            maximum
+            count
+        """
 
-    def build(
-        self,
-        history: Optional[Iterable[Any]] = None,
-    ) -> Dict[str, Any]:
+        if not isinstance(draw, dict):
+            raise TypeError(
+                "draw 必须是 dict"
+            )
 
-        if history is not None:
-            self.set_history(history)
+        # --------------------------------------------------------
+        # 读取号码
+        # --------------------------------------------------------
 
-        front_range = range(
+        front = draw.get(
+            "front",
+            draw.get(
+                "front_numbers",
+                []
+            )
+        )
+
+        back = draw.get(
+            "back",
+            draw.get(
+                "back_numbers",
+                []
+            )
+        )
+
+        # --------------------------------------------------------
+        # 标准化前区
+        # 大乐透前区：1~35，5个
+        # --------------------------------------------------------
+
+        front = self._normalize_numbers(
+            front,
             self.FRONT_MIN,
-            self.FRONT_MAX + 1,
+            self.FRONT_MAX,
+            self.FRONT_COUNT,
         )
 
-        back_range = range(
+        # --------------------------------------------------------
+        # 标准化后区
+        # 大乐透后区：1~12，2个
+        # --------------------------------------------------------
+
+        back = self._normalize_numbers(
+            back,
             self.BACK_MIN,
-            self.BACK_MAX + 1,
+            self.BACK_MAX,
+            self.BACK_COUNT,
         )
 
-        front_counter = self._front_counter()
-        back_counter = self._back_counter()
+        # --------------------------------------------------------
+        # 排序
+        # --------------------------------------------------------
+
+        front = sorted(front)
+        back = sorted(back)
+
+        # --------------------------------------------------------
+        # 前区和值
+        # --------------------------------------------------------
+
+        front_sum = sum(front)
+
+        # --------------------------------------------------------
+        # 前区奇偶
+        # --------------------------------------------------------
+
+        front_odd = sum(
+            1
+            for number in front
+            if number % 2 == 1
+        )
+
+        front_even = sum(
+            1
+            for number in front
+            if number % 2 == 0
+        )
+
+        # --------------------------------------------------------
+        # 前区连号
+        #
+        # 例如：
+        # [1,2,3,10,20]
+        #
+        # 1-2 -> 1
+        # 2-3 -> 1
+        #
+        # 所以 consecutive = 2
+        # --------------------------------------------------------
+
+        consecutive = 0
+
+        for index in range(
+            len(front) - 1
+        ):
+            if (
+                front[index + 1]
+                - front[index]
+                == 1
+            ):
+                consecutive += 1
+
+        # --------------------------------------------------------
+        # 前区号码间距
+        #
+        # [1,2,3,10,20]
+        #
+        # gaps =
+        # [1,1,7,10]
+        # --------------------------------------------------------
+
+        gaps = []
+
+        for index in range(
+            len(front) - 1
+        ):
+            gaps.append(
+                front[index + 1]
+                - front[index]
+            )
+
+        # --------------------------------------------------------
+        # 间距统计
+        # --------------------------------------------------------
+
+        if gaps:
+            gap_min = min(gaps)
+            gap_max = max(gaps)
+        else:
+            gap_min = 0
+            gap_max = 0
+
+        # --------------------------------------------------------
+        # 后区和值
+        # --------------------------------------------------------
+
+        back_sum = sum(back)
+
+        # --------------------------------------------------------
+        # 后区奇偶
+        # --------------------------------------------------------
+
+        back_odd = sum(
+            1
+            for number in back
+            if number % 2 == 1
+        )
+
+        back_even = sum(
+            1
+            for number in back
+            if number % 2 == 0
+        )
+
+        # --------------------------------------------------------
+        # 返回统一结构
+        # --------------------------------------------------------
 
         return {
-            "version": self.VERSION,
-
-            "draw_count": len(self.history),
-
-            "frequency": {
-                "front": self._frequency(
-                    front_counter,
-                    front_range,
-                ),
-                "back": self._frequency(
-                    back_counter,
-                    back_range,
-                ),
-            },
-
-            "omission": {
-                "front": self._omission(
-                    front_range,
-                    "front",
-                ),
-                "back": self._omission(
-                    back_range,
-                    "back",
-                ),
-            },
-
-            "hot_cold": {
-                "front": self._hot_cold(
-                    front_counter,
-                    front_range,
-                ),
-                "back": self._hot_cold(
-                    back_counter,
-                    back_range,
-                ),
-            },
-
-            "latest": (
-                self.extract_draw_features(
-                    self.history[-1]
-                )
-                if self.history
-                else {}
+            "issue": draw.get(
+                "issue"
             ),
+
+            "front": {
+                "sum": {
+                    "sum": front_sum
+                },
+
+                "odd": {
+                    "count": front_odd
+                },
+                "even": {
+                    "count": front_even
+                },
+                # V1.0 / 测试兼容结构
+                "odd_even": {
+                    "odd": front_odd,
+                    "even": front_even,
+                },
+
+                "consecutive": {
+                    "count": consecutive
+                },
+                "consecutive_count": consecutive,
+                "gaps": gaps,
+
+                "numbers": front,
+            },
+
+            "back": {
+                "sum": {
+                    "sum": back_sum
+                },
+
+            "odd": {
+                "count": back_odd
+            },
+
+            "even": {
+                "count": back_even
+            },
+
+            # V1.0 / 测试兼容结构
+            "odd_even": {
+                "odd": back_odd,
+                "even": back_even,
+            },
+
+            "numbers": back,
+       },
+    }
+    # ==========================================================
+    # 候选方案基础特征
+    # ==========================================================
+
+    def _candidate_frequency(
+        self,
+        numbers,
+        frequency,
+    ):
+        return {
+            number: frequency.get(
+                number,
+                0,
+            )
+            for number in numbers
         }
 
-    # =========================================================
-    # 候选号码特征
-    # =========================================================
-
-    def score_candidate_features(
+    def _candidate_omission(
         self,
-        candidate: Dict[str, Any],
-        features: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+        numbers,
+        omission,
+    ):
+        return {
+            number: omission.get(
+                number,
+                len(self.history),
+            )
+            for number in numbers
+        }
+
+    # ==========================================================
+    # 候选特征
+    # ==========================================================
+
+    def build_candidate_features(
+        self,
+        candidate,
+        features=None,
+    ):
+        if not isinstance(
+            candidate,
+            dict,
+        ):
+            raise FeaturePipelineError(
+                "candidate 必须为 dict"
+            )
+
+        front = self._normalize_numbers(
+            candidate.get("front"),
+            self.FRONT_MIN,
+            self.FRONT_MAX,
+            self.FRONT_COUNT,
+        )
+
+        back = self._normalize_numbers(
+            candidate.get("back"),
+            self.BACK_MIN,
+            self.BACK_MAX,
+            self.BACK_COUNT,
+        )
+
+        if not front or not back:
+            raise FeaturePipelineError(
+                "candidate 前区或后区数据非法"
+            )
 
         if features is None:
             features = self.build()
 
-        front = sorted(
-            int(x)
-            for x in candidate.get("front", [])
+        frequency = features.get(
+            "frequency",
+            {
+                "front": {},
+                "back": {},
+            },
         )
 
-        back = sorted(
-            int(x)
-            for x in candidate.get("back", [])
+        omission = features.get(
+            "omission",
+            {
+                "front": {},
+                "back": {},
+            },
         )
 
-        front_frequency = features[
-            "frequency"
-        ]["front"]
+        front_feature = self._number_features(
+            front
+        )
 
-        back_frequency = features[
-            "frequency"
-        ]["back"]
-
-        front_omission = features[
-            "omission"
-        ]["front"]
-
-        back_omission = features[
-            "omission"
-        ]["back"]
+        back_feature = self._number_features(
+            back
+        )
 
         return {
             "frequency": {
-                "front": sum(
-                    front_frequency.get(x, 0)
-                    for x in front
-                ),
-                "back": sum(
-                    back_frequency.get(x, 0)
-                    for x in back
-                ),
+                "front":
+                    self._candidate_frequency(
+                        front,
+                        frequency.get(
+                            "front",
+                            {},
+                        ),
+                    ),
+                "back":
+                    self._candidate_frequency(
+                        back,
+                        frequency.get(
+                            "back",
+                            {},
+                        ),
+                    ),
             },
 
             "omission": {
-                "front": sum(
-                    front_omission.get(x, 0)
-                    for x in front
-                ),
-                "back": sum(
-                    back_omission.get(x, 0)
-                    for x in back
-                ),
+                "front":
+                    self._candidate_omission(
+                        front,
+                        omission.get(
+                            "front",
+                            {},
+                        ),
+                    ),
+                "back":
+                    self._candidate_omission(
+                        back,
+                        omission.get(
+                            "back",
+                            {},
+                        ),
+                    ),
             },
 
             "sum": {
-                "front": sum(front),
-                "back": sum(back),
+                "front":
+                    front_feature["sum"],
+                "back":
+                    back_feature["sum"],
             },
 
             "odd_even": {
                 "front":
-                    self._odd_even(front),
+                    front_feature["odd_even"],
                 "back":
-                    self._odd_even(back),
+                    back_feature["odd_even"],
             },
 
             "consecutive": {
                 "front":
-                    self._consecutive_count(front),
+                    front_feature[
+                        "consecutive_count"
+                    ],
                 "back":
-                    self._consecutive_count(back),
+                    back_feature[
+                        "consecutive_count"
+                    ],
             },
 
             "distribution": {
                 "front":
-                    self._distribution(front),
+                    front_feature[
+                        "distribution"
+                    ],
+                "back":
+                    back_feature[
+                        "distribution"
+                    ],
             },
 
             "gaps": {
                 "front":
-                    self._gaps(front),
+                    front_feature["gaps"],
                 "back":
-                    self._gaps(back),
+                    back_feature["gaps"],
             },
         }
 
-    # =========================================================
-    # 信息接口
-    # =========================================================
+    # ==========================================================
+    # 兼容接口：score_candidate_features
+    # ==========================================================
 
-    def info(self) -> Dict[str, Any]:
+    def score_candidate_features(
+        self,
+        candidate,
+        features=None,
+    ):
+        """
+        V1.0 兼容接口。
 
+        当前阶段不做最终模型评分，
+        只负责产生供后续 Score/Fusion Engine
+        使用的结构化候选特征。
+        """
+
+        return self.build_candidate_features(
+            candidate,
+            features,
+        )
+
+    # ==========================================================
+    # 完整 Pipeline
+    # ==========================================================
+
+    def build(self,history=None):
+        frequency = self.build_frequency()
+
+        omission = self.build_omission()
+
+        hot_cold = self.build_hot_cold()
+
+        latest = self.build_latest()
+        if history is not None:
+            self.set_history(history)
         return {
             "version": self.VERSION,
-            "draw_count": len(self.history),
+
+            "draw_count": len(
+                self.history
+            ),
+
+            "frequency": frequency,
+
+            "omission": omission,
+
+            "hot_cold": hot_cold,
+
+            "latest": latest,
+        }
+
+    # ==========================================================
+    # 信息
+    # ==========================================================
+
+    def info(self):
+        return {
+            "version": self.VERSION,
+            "name": "Feature Pipeline",
+
+            "draw_count": len(
+                self.history
+            ),
+
             "front_range": (
                 self.FRONT_MIN,
                 self.FRONT_MAX,
             ),
-            "front_pick": self.FRONT_PICK,
+
+            "front_count":
+                self.FRONT_COUNT,
+
             "back_range": (
                 self.BACK_MIN,
                 self.BACK_MAX,
             ),
-            "back_pick": self.BACK_PICK,
+
+            "back_count":
+                self.BACK_COUNT,
         }
