@@ -120,6 +120,13 @@ class DLTLab:
             candidates=candidates,
 
         )
+
+        if budget <=0:
+
+           raise ValueError(
+             "预算必须大于0"
+    )
+
         print("DEBUG RESULT")
         print(result)
 
@@ -138,7 +145,14 @@ class DLTLab:
             self.VERSION
         )
 
+        result["budget"]=budget
 
+        result["append"]=append
+
+        result["mode"]=mode
+
+        result["top_n"]=top_n
+        
         return result
 
 

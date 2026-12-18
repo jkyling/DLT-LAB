@@ -1,0 +1,7 @@
+{
+    "hot_weight": 20,
+    "cold_weight": 30,
+    "omission_weight": 20,
+    "zone_weight": 25,
+    "consecutive_weight": 5
+}

@@ -1,0 +1,562 @@
+
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+from scipy import stats
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+RUNS = {
+    "diversity_500_targets": (
+        ROOT / "data" / "backtest_window_comparison"
+        / "run_20261022_015903_322581" / "period_results.csv"
+    ),
+    "diversity_400_targets": (
+        ROOT / "data" / "backtest_window_comparison"
+        / "run_20261022_021956_096169" / "period_results.csv"
+    ),
+}
+
+HISTORY_PATH = ROOT / "data" / "dlt_history_full.csv"
+
+OUTPUT_DIR = (
+    ROOT / "data" / "backtest_window_comparison"
+    / "matched_diversity_baseline_analysis"
+)
+
+SEED = 20261021
+REPEATS = 100
+CANDIDATE_POOL_SIZE = 100
+CONFIDENCE = 0.95
+ACCEPTED_STATUS = {"success", "ok", "completed"}
+
+
+def normalize_issue(value: Any) -> str:
+    """统一期号格式，避免整数和字符串形式不一致。"""
+    text = str(value).strip()
+    try:
+        return str(int(float(text)))
+    except (TypeError, ValueError):
+        return text
+
+
+def valid_ticket(
+    front: Any,
+    back: Any,
+) -> tuple[list[int], list[int]] | None:
+    try:
+        f = sorted(int(n) for n in front)
+        b = sorted(int(n) for n in back)
+    except (TypeError, ValueError):
+        return None
+
+    if len(f) != 5 or len(set(f)) != 5:
+        return None
+    if any(n < 1 or n > 35 for n in f):
+        return None
+
+    if len(b) != 2 or len(set(b)) != 2:
+        return None
+    if any(n < 1 or n > 12 for n in b):
+        return None
+
+    return f, b
+
+
+def parse_model_tickets(value: Any) -> list[tuple[list[int], list[int]]]:
+    try:
+        decoded = json.loads(value) if isinstance(value, str) else value
+    except (json.JSONDecodeError, TypeError):
+        return []
+
+    if not isinstance(decoded, list):
+        return []
+
+    tickets = []
+    seen = set()
+
+    for item in decoded:
+        if not isinstance(item, dict):
+            continue
+
+        ticket = valid_ticket(item.get("front"), item.get("back"))
+        if ticket is None:
+            continue
+
+        front, back = ticket
+        identity = (tuple(front), tuple(back))
+
+        if identity in seen:
+            continue
+
+        seen.add(identity)
+        tickets.append((front, back))
+
+    return tickets
+
+
+def make_random_pool(
+    rng: random.Random,
+    count: int,
+) -> list[tuple[list[int], list[int]]]:
+    """生成固定长度的随机候选池，池内整注不重复。"""
+    tickets = []
+    seen = set()
+
+    while len(tickets) < count:
+        front = sorted(rng.sample(range(1, 36), 5))
+        back = sorted(rng.sample(range(1, 13), 2))
+        identity = (tuple(front), tuple(back))
+
+        if identity in seen:
+            continue
+
+        seen.add(identity)
+        tickets.append((front, back))
+
+    return tickets
+
+
+def select_diverse(
+    candidates: list[tuple[list[int], list[int]]],
+    count: int,
+    initial_cap: int = 2,
+) -> tuple[list[tuple[list[int], list[int]]], int]:
+    """
+    复现推荐引擎的贪心筛选规则：
+    先限制前区交集 <= 2；不足时依次放宽到 3、4、5。
+    每次放宽都会从候选池开头重新筛选。
+    返回实际选中注数及最终使用的重叠上限。
+    """
+    if count <= 0:
+        return [], initial_cap
+
+    unique = []
+    seen = set()
+
+    for front, back in candidates:
+        identity = (tuple(front), tuple(back))
+        if identity not in seen:
+            seen.add(identity)
+            unique.append((front, back))
+
+    for cap in range(initial_cap, 6):
+        chosen = []
+        chosen_fronts = []
+
+        for ticket in unique:
+            current = set(ticket[0])
+
+            if any(
+                len(current & previous) > cap
+                for previous in chosen_fronts
+            ):
+                continue
+
+            chosen.append(ticket)
+            chosen_fronts.append(current)
+
+            if len(chosen) >= count:
+                return chosen, cap
+
+    return unique[:count], 5
+
+
+def evaluate(
+    tickets: list[tuple[list[int], list[int]]],
+    actual_front: list[int],
+    actual_back: list[int],
+) -> dict[str, float]:
+    """计算与现有回测指标一致的核心表现指标。"""
+    if not tickets:
+        raise ValueError("不能评估空的投注组合")
+
+    winning_front = set(actual_front)
+    winning_back = set(actual_back)
+
+    front_hits = [
+        len(set(front) & winning_front)
+        for front, _ in tickets
+    ]
+    back_hits = [
+        len(set(back) & winning_back)
+        for _, back in tickets
+    ]
+
+    return {
+        "mean_front_hits": sum(front_hits) / len(front_hits),
+        "mean_back_hits": sum(back_hits) / len(back_hits),
+        "mean_total_hits": (
+            sum(front_hits) + sum(back_hits)
+        ) / len(tickets),
+        "any_front_3plus": float(any(x >= 3 for x in front_hits)),
+        "any_front_4plus": float(any(x >= 4 for x in front_hits)),
+        "any_back_1plus": float(any(x >= 1 for x in back_hits)),
+        "any_back_2plus": float(any(x >= 2 for x in back_hits)),
+        "unique_front_numbers": float(
+            len({n for front, _ in tickets for n in front})
+        ),
+        "unique_back_numbers": float(
+            len({n for _, back in tickets for n in back})
+        ),
+        "max_front_overlap": float(
+            max(
+                (
+                    len(set(tickets[i][0]) & set(tickets[j][0]))
+                    for i in range(len(tickets))
+                    for j in range(i + 1, len(tickets))
+                ),
+                default=0,
+            )
+        ),
+    }
+
+
+def load_history() -> dict[str, tuple[list[int], list[int]]]:
+    if not HISTORY_PATH.exists():
+        raise FileNotFoundError(f"历史数据不存在：{HISTORY_PATH}")
+
+    history = pd.read_csv(HISTORY_PATH, dtype={"issue": str})
+    required = [
+        "issue",
+        "front1", "front2", "front3", "front4", "front5",
+        "back1", "back2",
+    ]
+
+    missing = [column for column in required if column not in history.columns]
+    if missing:
+        raise ValueError(f"历史数据缺少字段：{missing}")
+
+    draws = {}
+
+    for _, row in history.iterrows():
+        issue = normalize_issue(row["issue"])
+
+        try:
+            front = sorted(int(row[f"front{i}"]) for i in range(1, 6))
+            back = sorted(int(row[f"back{i}"]) for i in range(1, 3))
+        except (TypeError, ValueError):
+            continue
+
+        if (
+            len(set(front)) != 5
+            or any(n < 1 or n > 35 for n in front)
+            or len(set(back)) != 2
+            or any(n < 1 or n > 12 for n in back)
+        ):
+            continue
+
+        draws[issue] = (front, back)
+
+    return draws
+
+
+def mean_ci(values: list[float]) -> tuple[float, float]:
+    if len(values) < 2:
+        return float("nan"), float("nan")
+
+    series = pd.Series(values, dtype=float)
+    mean = float(series.mean())
+    sem = float(stats.sem(series))
+
+    if sem == 0:
+        return mean, mean
+
+    critical = float(
+        stats.t.ppf(1 - (1 - CONFIDENCE) / 2, len(series) - 1)
+    )
+    return mean - critical * sem, mean + critical * sem
+
+
+def paired_p_value(differences: list[float]) -> float:
+    values = pd.Series(differences, dtype=float).dropna()
+
+    if values.empty or (values == 0).all():
+        return 1.0
+
+    try:
+        return float(
+            stats.wilcoxon(
+                values,
+                alternative="two-sided",
+                method="auto",
+            ).pvalue
+        )
+    except ValueError:
+        return 1.0
+
+
+def holm_adjust(values: list[float]) -> list[float]:
+    if not values:
+        return []
+
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    result = [1.0] * len(values)
+    running = 0.0
+
+    for rank, index in enumerate(order):
+        running = max(
+            running,
+            min(1.0, (len(values) - rank) * values[index]),
+        )
+        result[index] = running
+
+    return result
+
+
+def main() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    draws = load_history()
+
+    detail_rows = []
+    skipped_rows = []
+
+    # 缓存每期的随机组合，使同一期在不同训练窗口使用同一组随机对照。
+    random_cache: dict[
+        tuple[str, int, int],
+        tuple[
+            list[tuple[list[int], list[int]]],
+            list[tuple[list[int], list[int]]],
+            int,
+        ],
+    ] = {}
+
+    for run_name, csv_path in RUNS.items():
+        if not csv_path.exists():
+            skipped_rows.append({
+                "run": run_name,
+                "reason": f"输入文件不存在：{csv_path}",
+            })
+            continue
+
+        frame = pd.read_csv(csv_path, dtype={"issue": str})
+
+        if "status" in frame.columns:
+            status = frame["status"].astype(str).str.strip().str.lower()
+            frame = frame.loc[status.isin(ACCEPTED_STATUS)].copy()
+
+        if "window" not in frame.columns or "issue" not in frame.columns:
+            skipped_rows.append({
+                "run": run_name,
+                "reason": "缺少 window 或 issue 字段",
+            })
+            continue
+
+        for _, row in frame.iterrows():
+            issue = normalize_issue(row["issue"])
+
+            if issue not in draws:
+                skipped_rows.append({
+                    "run": run_name,
+                    "issue": issue,
+                    "reason": "历史开奖数据中找不到对应期号",
+                })
+                continue
+
+            model_tickets = parse_model_tickets(
+                row.get("model_tickets_json", "[]")
+            )
+
+            if not model_tickets:
+                skipped_rows.append({
+                    "run": run_name,
+                    "issue": issue,
+                    "reason": "model_tickets_json 为空或号码不合法",
+                })
+                continue
+
+            count = len(model_tickets)
+            if count != int(row.get("model_ticket_count", count)):
+                skipped_rows.append({
+                    "run": run_name,
+                    "issue": issue,
+                    "reason": "解析后的模型注数与记录注数不一致",
+                })
+                continue
+
+            actual_front, actual_back = draws[issue]
+            model_metrics = evaluate(
+                model_tickets, actual_front, actual_back
+            )
+
+            window = int(row["window"])
+            cache_key = (issue, count, window)
+
+            if cache_key not in random_cache:
+                ordinary_rng = random.Random(
+                    SEED + int(issue) * 1009 + count * 17 + window
+                )
+                ordinary_pool = make_random_pool(
+                    ordinary_rng,
+                    max(count, CANDIDATE_POOL_SIZE),
+                )
+                ordinary_tickets = ordinary_pool[:count]
+
+                # 多样性组使用独立、可复现的随机候选池。
+                diverse_rng = random.Random(
+                    SEED + int(issue) * 2027 + count * 31
+                    + window * 101 + 77
+                )
+                diverse_pool = make_random_pool(
+                    diverse_rng,
+                    max(count, CANDIDATE_POOL_SIZE),
+                )
+                diverse_tickets, used_cap = select_diverse(
+                    diverse_pool, count, initial_cap=2
+                )
+
+                random_cache[cache_key] = (
+                    ordinary_tickets,
+                    diverse_tickets,
+                    used_cap,
+                )
+
+            ordinary_tickets, diverse_tickets, used_cap = (
+                random_cache[cache_key]
+            )
+
+            ordinary_metrics = evaluate(
+                ordinary_tickets, actual_front, actual_back
+            )
+            diverse_metrics = evaluate(
+                diverse_tickets, actual_front, actual_back
+            )
+
+            for metric, model_value in model_metrics.items():
+                detail_rows.append({
+                    "run": run_name,
+                    "window": window,
+                    "issue": issue,
+                    "metric": metric,
+                    "model_value": model_value,
+                    "ordinary_random_value": ordinary_metrics[metric],
+                    "diverse_random_value": diverse_metrics[metric],
+                    "model_minus_ordinary": (
+                        model_value - ordinary_metrics[metric]
+                    ),
+                    "model_minus_diverse": (
+                        model_value - diverse_metrics[metric]
+                    ),
+                    "diverse_used_overlap_cap": used_cap,
+                    "model_ticket_count": count,
+                })
+
+    if not detail_rows:
+        raise SystemExit(
+            "没有可分析记录。请检查输入路径、历史数据期号和推荐记录格式。"
+        )
+
+    detail = pd.DataFrame(detail_rows)
+    detail_path = OUTPUT_DIR / "matched_diversity_detail.csv"
+    detail.to_csv(detail_path, index=False, encoding="utf-8-sig")
+
+    if skipped_rows:
+        pd.DataFrame(skipped_rows).to_csv(
+            OUTPUT_DIR / "skipped_records.csv",
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+    summary_rows = []
+
+    group_columns = ["run", "window", "metric"]
+
+    for keys, group in detail.groupby(group_columns):
+        run_name, window, metric = keys
+
+        for baseline_name, diff_column, baseline_column in [
+            (
+                "ordinary_random",
+                "model_minus_ordinary",
+                "ordinary_random_value",
+            ),
+            (
+                "diversity_matched_random",
+                "model_minus_diverse",
+                "diverse_random_value",
+            ),
+        ]:
+            differences = group[diff_column].astype(float).tolist()
+            lower, upper = mean_ci(differences)
+
+            summary_rows.append({
+                "run": run_name,
+                "window": window,
+                "metric": metric,
+                "baseline": baseline_name,
+                "n_issue_window_rows": len(group),
+                "model_mean": float(group["model_value"].mean()),
+                "baseline_mean": float(group[baseline_column].mean()),
+                "mean_difference": float(pd.Series(differences).mean()),
+                "ci_lower": lower,
+                "ci_upper": upper,
+                "p_value": paired_p_value(differences),
+            })
+
+    summary = pd.DataFrame(summary_rows)
+    summary["p_holm_within_run_baseline"] = float("nan")
+
+    # 在每个 run + baseline 内，对全部窗口和指标校正。
+    for (run_name, baseline_name), indexes in summary.groupby(
+        ["run", "baseline"]
+    ).groups.items():
+        indexes = list(indexes)
+        adjusted = holm_adjust(
+            summary.loc[indexes, "p_value"].astype(float).tolist()
+        )
+        summary.loc[indexes, "p_holm_within_run_baseline"] = adjusted
+
+    summary["significant_holm_0_05"] = (
+        summary["p_holm_within_run_baseline"] < 0.05
+    )
+
+    summary_path = OUTPUT_DIR / "matched_diversity_summary.csv"
+    summary.to_csv(summary_path, index=False, encoding="utf-8-sig")
+
+    print("=" * 100)
+    print("匹配多样性随机基线分析完成")
+    print("=" * 100)
+    print(f"明细：{detail_path}")
+    print(f"汇总：{summary_path}")
+    if skipped_rows:
+        print(
+            f"跳过记录：{len(skipped_rows)}；"
+            f"详见 {OUTPUT_DIR / 'skipped_records.csv'}"
+        )
+
+    print()
+    cols = [
+        "run",
+        "window",
+        "metric",
+        "baseline",
+        "n_issue_window_rows",
+        "model_mean",
+        "baseline_mean",
+        "mean_difference",
+        "ci_lower",
+        "ci_upper",
+        "p_value",
+        "p_holm_within_run_baseline",
+    ]
+    print(summary[cols].round(6).to_string(index=False))
+
+    print()
+    print("解释：")
+    print("1. mean_difference = 模型指标 - 随机组指标，正数表示模型实测更高。")
+    print("2. 置信区间和配对检验基于同一期模型与随机组合的差值。")
+    print("3. p_holm_within_run_baseline 是多重检验校正后的 p 值。")
+    print("4. 多样性随机组使用与推荐引擎相同的 2、3、4、5 重叠上限放宽规则。")
+    print("5. 本实验每期只抽取一组普通随机组合和一组多样性组合；")
+    print(f"   如需降低单次随机组合的波动，可把 REPEATS 方案扩展为多次重复，当前设置为 {REPEATS}。")
+    print("6. 本脚本比较历史回测表现，不构成未来中奖概率或收益保证。")
+
+
+if __name__ == "__main__":
+    main()
